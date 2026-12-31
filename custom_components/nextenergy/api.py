@@ -7,7 +7,9 @@ JSON "screen service" calls. This client performs the same calls the app does:
 1. ``ActionDoLogin`` with username/password, which sets session cookies including the
    CSRF token (``nr2Users_*`` cookie, ``crf=`` part).
 2. ``ScreenDataSetGetContractByUserId`` to find the contract id.
-3. ``DataActionGetPriceDataPoints`` per day and cost level, returning 24 hourly prices.
+3. ``DataActionGetPropositionData`` per day, returning the contract's tariff (purchase fees).
+4. ``DataActionGetPriceDataPoints`` per day and cost level, returning 24 hourly prices. The
+   tariff has to be passed along: without it the server silently returns generic prices.
 
 Every call must carry the module version and the action's API version. Both change
 whenever NextEnergy publishes a new app version, so they are read from the app's own
@@ -55,6 +57,13 @@ _CONTRACT = _Endpoint(
     path="screenservices/Mobile_EnergyNext_CW/WidgetFlow/MarketPrices_Quarterly_v2/ScreenDataSetGetContractByUserId",
     view="MainFlow.MarketPrices",
     fallback_api_version="8iE27Lmd9o3E3fXohOX9Uw",
+)
+_PROPOSITION = _Endpoint(
+    script="Mobile_EnergyNext_CW.WidgetFlow.MarketPrices_Quarterly_v2.mvc.js",
+    action="DataActionGetPropositionData",
+    path="screenservices/Mobile_EnergyNext_CW/WidgetFlow/MarketPrices_Quarterly_v2/DataActionGetPropositionData",
+    view="MainFlow.MarketPrices",
+    fallback_api_version="jwGfLFM2V1+W_I1iNQ_HCw",
 )
 _PRICES = _Endpoint(
     script="Mobile_EnergyNext_CW.WidgetFlow.MarketPrices_Quarterly_v2.mvc.js",
@@ -153,19 +162,32 @@ class NextEnergyClient:
             return await self._fetch_day_prices(day, cost_level)
 
     async def _fetch_day_prices(self, day: date, cost_level: str) -> DayPrices:
+        contract_info = {"ContractId": self._contract_id}
+        client_variables = {"PriceDate": day.isoformat(), "PriceCostLevel": cost_level}
+        result = await self._call(
+            _PROPOSITION,
+            {
+                "screenData": {"variables": {"ContractInfo": contract_info}},
+                "clientVariables": client_variables,
+            },
+        )
+        if "exception" in result:
+            raise _SessionError(result["exception"].get("message"))
+        proposition = (result.get("data") or {}).get("OutContractProposition") or {}
+        if not (proposition.get("Electricity") or {}).get("PropositionTypeId"):
+            # Fail rather than show generic prices that are not the contract's.
+            raise _SessionError(f"No contract tariff found for {day}")
+
         result = await self._call(
             _PRICES,
             {
                 "screenData": {
                     "variables": {
-                        "ContractId": self._contract_id,
-                        "DateTime": f"{day.isoformat()}T00:00:00.000Z",
+                        "ContractInfo": contract_info,
+                        "ContractProposition": proposition,
                     }
                 },
-                "clientVariables": {
-                    "PriceDate": day.isoformat(),
-                    "PriceCostLevel": cost_level,
-                },
+                "clientVariables": client_variables,
             },
         )
         if "exception" in result:
@@ -223,7 +245,7 @@ class NextEnergyClient:
         url_versions: dict[str, str] = manifest.get("urlVersions", {})
 
         scripts: dict[str, str] = {}
-        for endpoint in (_LOGIN, _CONTRACT, _PRICES):
+        for endpoint in (_LOGIN, _CONTRACT, _PROPOSITION, _PRICES):
             key = f"/Mobile_EnergyNext/scripts/{endpoint.script}"
             if key not in scripts:
                 try:
@@ -232,7 +254,7 @@ class NextEnergyClient:
                     _LOGGER.debug("Could not load %s: %s", key, err)
                     scripts[key] = ""
             match = re.search(
-                rf'"{endpoint.action}", "{re.escape(endpoint.path)}", "([\w-]+)"', scripts[key]
+                rf'"{endpoint.action}", "{re.escape(endpoint.path)}", "([^"]+)"', scripts[key]
             )
             if match:
                 self._api_versions[endpoint.action] = match.group(1)
